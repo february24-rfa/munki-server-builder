@@ -1,0 +1,200 @@
+#!/bin/bash
+# postinstall — Munki Server Setup
+# Dipanggil otomatis oleh Installer.app sebagai root.
+# Semua path bisa diprefix lewat MUNKI_SANDBOX untuk keperluan test.
+
+set -u
+
+ROOT="${MUNKI_SANDBOX:-}"
+LOG="$ROOT/var/log/munki-server-setup.log"
+MUNKI_DIR="$ROOT/usr/local/munki"
+REPO="$ROOT/Library/WebServer/Documents/munki_repo"
+BOOTSTRAP="$ROOT/Library/WebServer/Documents/munki_bootstrap"
+HTTPD_CONF="$ROOT/etc/apache2/httpd.conf"
+CATALOGS="production all"
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+: > "$LOG"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') | $1" | tee -a "$LOG" >&2; }
+fail() { log "ERROR: $1"; exit 1; }
+
+# ---------- 1. munkitools ----------
+install_munkitools() {
+  if [[ -x "$MUNKI_DIR/managedsoftwareupdate" ]]; then
+    log "munkitools sudah terpasang — skip."
+    return 0
+  fi
+  local pkg
+  pkg=$(/usr/bin/find "$BOOTSTRAP" -maxdepth 1 -name 'munkitools-*.pkg' 2>/dev/null | head -1)
+  [[ -n "$pkg" ]] || fail "munkitools pkg tidak ada di $BOOTSTRAP"
+  log "Install munkitools: $(basename "$pkg")"
+  if [[ -n "$ROOT" ]]; then
+    log "[sandbox] skip installer -pkg"
+  else
+    /usr/sbin/installer -pkg "$pkg" -target / >>"$LOG" 2>&1 || fail "installer -pkg gagal"
+    [[ -x "$MUNKI_DIR/managedsoftwareupdate" ]] || fail "munkitools tidak muncul di $MUNKI_DIR"
+  fi
+  log "munkitools OK."
+}
+
+# ---------- 2. repo scaffold ----------
+scaffold_repo() {
+  local fresh=0
+  [[ -d "$REPO" ]] || fresh=1
+  log "Bikin struktur repo: $REPO"
+  /bin/mkdir -p "$REPO"/{catalogs,manifests,pkgs,pkgsinfo,icons}
+  for c in $CATALOGS; do
+    if [[ ! -f "$REPO/catalogs/$c" ]]; then
+      # catalog harus array kosong, bukan dict — makecatalogs menolak dict
+      printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<array/>\n</plist>\n' > "$REPO/catalogs/$c"
+      /usr/bin/plutil -lint "$REPO/catalogs/$c" >>"$LOG" 2>&1 || fail "catalog $c tidak valid"
+      log "catalog dibuat: $c"
+    fi
+  done
+  if [[ ! -f "$REPO/manifests/macOS-Office" ]]; then
+    /usr/bin/plutil -create xml1 "$REPO/manifests/macOS-Office" 2>/dev/null
+    /usr/bin/plutil -insert catalogs -json '["production"]' "$REPO/manifests/macOS-Office" 2>/dev/null
+    /usr/bin/plutil -insert managed_installs -json '[]' "$REPO/manifests/macOS-Office" 2>/dev/null
+    log "manifest dibuat: macOS-Office"
+  fi
+  # MunkiAdmin butuh tulis ke repo. Jangan chown kalau repo sudah ada —
+  # jangan sampai menimpa ownership yang sudah disetel manual.
+  if [[ "$fresh" -eq 1 ]]; then
+    local u g
+    u=$(stat -f%Su /dev/console 2>/dev/null || echo admin)
+    g=admin
+    [[ "$u" == "root" || "$u" == "loginwindow" ]] && u=admin
+    id -g admin >/dev/null 2>&1 || g=$(id -gn "$u" 2>/dev/null || echo admin)
+    /usr/sbin/chown -R "$u":"$g" "$REPO" 2>/dev/null
+    /bin/chmod -R g+w "$REPO" 2>/dev/null
+    log "repo owner: $u:$g (group-writable)"
+  else
+    log "repo sudah ada — ownership tidak diubah"
+  fi
+}
+
+# ---------- 3. apache ----------
+configure_apache() {
+  [[ -f "$HTTPD_CONF" ]] || { log "httpd.conf tidak ada — skip apache."; return 0; }
+  if /usr/bin/grep -q '"/Library/WebServer/Documents/munki_repo"' "$HTTPD_CONF"; then
+    log "Directory block munki_repo sudah ada — skip."
+  else
+    log "Tambah Directory block munki_repo ke httpd.conf"
+    # ServerName hanya kalau belum ada yang aktif (stock config masih comment)
+    if ! /usr/bin/grep -qE '^[[:space:]]*ServerName' "$HTTPD_CONF"; then
+      printf '\nServerName localhost\n' >> "$HTTPD_CONF"
+    fi
+    cat >> "$HTTPD_CONF" <<'EOF'
+
+# --- Munki repo (ditambahkan oleh Munki Server Setup) ---
+<Directory "/Library/WebServer/Documents/munki_repo">
+    Options Indexes FollowSymLinks
+    AllowOverride None
+    Require all granted
+</Directory>
+EOF
+  fi
+  if [[ -n "$ROOT" ]]; then log "[sandbox] skip apache start"; return 0; fi
+  /usr/sbin/apachectl configtest >>"$LOG" 2>&1 && log "apache config OK" || log "WARN: apache configtest gagal"
+  /usr/sbin/apachectl start >>"$LOG" 2>&1 || log "apachectl start: sudah jalan atau gagal, cek log"
+  /bin/launchctl load -w /System/Library/LaunchDaemons/org.apache.httpd.plist >>"$LOG" 2>&1 || true
+  log "apache dijalankan."
+}
+
+# ---------- 4. katalog ----------
+build_catalogs() {
+  if [[ -n "$ROOT" ]]; then log "[sandbox] skip makecatalogs"; return 0; fi
+  [[ -x "$MUNKI_DIR/makecatalogs" ]] || { log "makecatalogs tidak ada — skip."; return 0; }
+  # makecatalogs membuang catalog yang tidak dipakai pkginfo mana pun.
+  # Kalau masih kosong, biarkan placeholder array kosong tetap ada.
+  local n
+  n=$(/usr/bin/find "$REPO/pkgsinfo" -type f -name '*.plist' 2>/dev/null | wc -l | tr -d ' ')
+  if [[ "$n" -eq 0 ]]; then
+    log "pkgsinfo kosong ($n) — makecatalogs dilewati, catalog placeholder dipertahankan"
+    return 0
+  fi
+  "$MUNKI_DIR/makecatalogs" "$REPO" >>"$LOG" 2>&1 && log "makecatalogs OK ($n pkginfo)" || log "WARN: makecatalogs gagal"
+}
+
+# ---------- 5. info client ----------
+write_client_info() {
+  local ip
+  ip="${MUNKI_SERVER_IP:-}"
+  if [[ -z "$ip" ]]; then
+    ip=$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null || true)
+    [[ -z "$ip" ]] && ip=$(/usr/sbin/ipconfig getifaddr en1 2>/dev/null || true)
+    [[ -z "$ip" ]] && ip=$(/usr/bin/awk '/inet / && $2!="127.0.0.1" {print $2; exit}' <(/sbin/ifconfig) 2>/dev/null || true)
+  fi
+  [[ -z "$ip" ]] && ip="127.0.0.1"
+  cat > "$BOOTSTRAP/CLIENT-INSTALL.txt" <<EOF
+Munki Server siap. IP server terdeteksi: $ip
+
+Jalankan di Mac client (satu baris):
+
+  curl -fsSL http://$ip/munki_bootstrap/bootstrap_client.sh | sudo SERVER_URL="http://$ip" CLIENT_ID="macOS-Office" bash
+
+Kalau IP server berubah (DHCP), edit ulang file ini atau jalankan:
+
+  sudo /usr/local/munki-server/update-server-ip.sh
+
+Repo URL : http://$ip/munki_repo
+Bootstrap: http://$ip/munki_bootstrap
+Log setup: /var/log/munki-server-setup.log
+EOF
+  log "CLIENT-INSTALL.txt ditulis (IP: $ip)"
+  echo "$ip" > "$BOOTSTRAP/.server_ip"
+}
+
+install_helper() {
+  local dst="$ROOT/usr/local/munki-server"
+  /bin/mkdir -p "$dst"
+  cat > "$dst/update-server-ip.sh" <<'EOF'
+#!/bin/bash
+# Refresh IP server di CLIENT-INSTALL.txt setelah IP berubah.
+set -u
+B=/Library/WebServer/Documents/munki_bootstrap
+ip=$(ipconfig getifaddr en0 || ipconfig getifaddr en1)
+[[ -z "$ip" ]] && { echo "IP tidak terdeteksi"; exit 1; }
+sed -i '' -E "s#http://[0-9.]+/#http://$ip/#g" "$B/CLIENT-INSTALL.txt"
+echo "$ip" > "$B/.server_ip"
+echo "IP server sekarang: $ip"
+cat "$B/CLIENT-INSTALL.txt"
+EOF
+  cat > "$dst/verify.sh" <<'EOF'
+#!/bin/bash
+# Cek hasil setup server Munki. Exit 0 = semua syarat terpenuhi.
+set -u
+R=/Library/WebServer/Documents/munki_repo
+ok=0; bad=0
+chk() { if eval "$2" >/dev/null 2>&1; then echo "OK   $1"; else echo "FAIL $1"; bad=$((bad+1)); fi }
+chk "munkitools terpasang"        "[ -x /usr/local/munki/managedsoftwareupdate ]"
+chk "makecatalogs ada"            "[ -x /usr/local/munki/makecatalogs ]"
+chk "munkiimport ada"             "[ -x /usr/local/munki/munkiimport ]"
+chk "MunkiAdmin.app"              "[ -d /Applications/MunkiAdmin.app ]"
+chk "repo 5 folder"               "[ -d $R/catalogs ] && [ -d $R/manifests ] && [ -d $R/pkgs ] && [ -d $R/pkgsinfo ] && [ -d $R/icons ]"
+chk "catalog production"          "[ -f $R/catalogs/production ]"
+chk "manifest macOS-Office"       "[ -f $R/manifests/macOS-Office ]"
+chk "repo writable user console"  "sudo -n true; [ -w $R/pkgsinfo ]"
+chk "apache jalan"                "pgrep -x httpd"
+chk "repo via HTTP 200"           "curl -fs -o /dev/null http://localhost/munki_repo/"
+chk "directory block httpd.conf"  "grep -q munki_repo /etc/apache2/httpd.conf"
+chk "CLIENT-INSTALL.txt"          "[ -f /Library/WebServer/Documents/munki_bootstrap/CLIENT-INSTALL.txt ]"
+echo "---"
+if [ "$bad" -eq 0 ]; then echo "SEMUA OK"; exit 0; fi
+echo "$bad gagal"; exit 1
+EOF
+  /bin/chmod 755 "$dst/update-server-ip.sh" "$dst/verify.sh"
+  log "helper: $dst/{update-server-ip.sh,verify.sh}"
+}
+
+# ---------- main ----------
+log "===== Munki Server Setup mulai ====="
+install_munkitools
+scaffold_repo
+configure_apache
+build_catalogs
+write_client_info
+install_helper
+log "===== Munki Server Setup selesai ====="
+exit 0
