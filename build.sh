@@ -24,7 +24,8 @@ USE_LOCAL="${USE_LOCAL:-0}"
 
 OUT="dist"
 STAGE="build/stage"
-CACHE="build/cache"
+# cache di luar build/ — `rm -rf build` tidak boleh menghapus unduhan
+CACHE=".cache"
 
 die() { echo "FAIL: $1" >&2; exit 1; }
 note() { echo "  $1"; }

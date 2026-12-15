@@ -57,8 +57,8 @@ USE_LOCAL=1 ./build.sh                              # offline: pakai bahan di me
 /Applications/MunkiAdmin.app
 ```
 
-Unduhan di-cache di `build/cache/`, jadi build berikutnya tidak unduh ulang
-kecuali `build/` dihapus.
+Unduhan di-cache di `.cache/`, jadi build berikutnya tidak unduh ulang
+kecuali folder itu dihapus.
 
 ## Install di Mac target
 
