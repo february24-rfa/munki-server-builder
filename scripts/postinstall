@@ -65,7 +65,10 @@ scaffold_repo() {
     u=$(stat -f%Su /dev/console 2>/dev/null || echo admin)
     g=admin
     [[ "$u" == "root" || "$u" == "loginwindow" ]] && u=admin
-    id -g admin >/dev/null 2>&1 || g=$(id -gn "$u" 2>/dev/null || echo admin)
+    # admin itu GROUP, bukan user — `id -g admin` selalu gagal. Pakai dscl.
+    if ! /usr/bin/dscl . -read /Groups/admin PrimaryGroupID >/dev/null 2>&1; then
+      g=$(id -gn "$u" 2>/dev/null || echo staff)
+    fi
     /usr/sbin/chown -R "$u":"$g" "$REPO" 2>/dev/null
     /bin/chmod -R g+w "$REPO" 2>/dev/null
     log "repo owner: $u:$g (group-writable)"
