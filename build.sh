@@ -105,7 +105,8 @@ cp "$TOOLS_PKG" "$STAGE/Library/WebServer/Documents/munki_bootstrap/"
 
 # ---------- 3. MunkiAdmin.app ----------
 MNT=""
-cleanup_mnt() { [[ -n "$MNT" && -d "$MNT" ]] && hdiutil detach "$MNT" -quiet 2>/dev/null; }
+# return 0 wajib: trap EXIT menimpa exit status script kalau test gagal
+cleanup_mnt() { [[ -n "${MNT:-}" && -d "${MNT:-}" ]] && hdiutil detach "$MNT" -quiet 2>/dev/null; return 0; }
 trap cleanup_mnt EXIT
 
 if [[ "$USE_LOCAL" == "1" && -d "$LOCAL_APP" ]]; then
